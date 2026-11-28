@@ -35,7 +35,7 @@ from datetime import date, datetime, timedelta, timezone
 CIF = "4238804"
 COMPANY = "FLOROMIN SRL"
 API_URL = "https://www.9to5.ro/wp-json/wp/v2/job-listings?search=FLOROMIN&per_page=100"
-PEVIITOR_SEARCH_URL = "https://api.peviitor.ro/v1/search/?company=FLOROMIN&page=1&rows=100"
+PEVIITOR_SEARCH_URL = "https://api.peviitor.ro/v1/scraper/jobs/?cif=4238804"
 UPLOAD_URL = "https://api.peviitor.ro/v1/scraper/jobs/upload/"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 "

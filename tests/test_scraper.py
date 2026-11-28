@@ -93,6 +93,9 @@ class TestBuildJob(unittest.TestCase):
 
 
 class TestRobustSource(unittest.TestCase):
+    def test_anti_duplicate_endpoint_uses_cif(self):
+        self.assertIn("cif=4238804", scraper.PEVIITOR_SEARCH_URL)
+
     def test_non_json_response_is_reported(self):
         with patch.object(scraper, "fetch_text", return_value="<html>Cloudflare</html>"):
             with self.assertRaises(RuntimeError) as ctx:
