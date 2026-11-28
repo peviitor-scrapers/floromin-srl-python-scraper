@@ -1,0 +1,121 @@
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout
+from datetime import date, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import scraper  # noqa: E402
+
+JOB_URL = "https://www.9to5.ro/loc-de-munca/manipulant-marfuri-poiana-stampei/"
+
+
+def job_page(employer="FLOROMIN SRL", posted=None, valid_through=None,
+             title="Manipulant Marfuri", locality="Poiana Stampei"):
+    posted = posted or date.today().isoformat()
+    valid = f', "validThrough": "{valid_through}"' if valid_through else ""
+    return f"""<!doctype html><html><body>
+<script type="application/ld+json">
+{{"@context":"https://schema.org","@type":"JobPosting","title":"{title}",
+ "datePosted":"{posted}"{valid},
+ "hiringOrganization":{{"@type":"Organization","name":"{employer}"}},
+ "jobLocation":{{"@type":"Place","address":{{"@type":"PostalAddress",
+ "addressLocality":"{locality}","addressRegion":"Suceava","addressCountry":"RO"}}}},
+ "url":"{JOB_URL}"}}
+</script>
+</body></html>"""
+
+
+def listing(link=JOB_URL):
+    return {"id": 31718, "link": link, "title": {"rendered": "Manipulant Marfuri"}}
+
+
+class TestParseJob(unittest.TestCase):
+    def test_fields(self):
+        parsed = scraper.parse_job(scraper.find_jobposting(job_page()))
+        self.assertEqual(parsed["title"], "Manipulant Marfuri")
+        self.assertEqual(parsed["employer"], "FLOROMIN SRL")
+        self.assertEqual(parsed["locality"], "Poiana Stampei")
+        self.assertEqual(parsed["posted"], date.today().isoformat())
+        self.assertEqual(parsed["url"], JOB_URL)
+
+    def test_graph_container(self):
+        page = ('<script type="application/ld+json">{"@graph":['
+                '{"@type":"WebSite"},{"@type":"JobPosting","title":"X","url":"u"}]}'
+                '</script>')
+        self.assertEqual(scraper.find_jobposting(page)["title"], "X")
+
+    def test_fallback_url(self):
+        parsed = scraper.parse_job(scraper.find_jobposting(job_page().replace(
+            f'"url":"{JOB_URL}"', '"url":null')), JOB_URL)
+        self.assertEqual(parsed["url"], JOB_URL)
+
+
+class TestValidation(unittest.TestCase):
+    def test_target_only_floromin(self):
+        self.assertTrue(scraper.is_target_job(scraper.parse_job(scraper.find_jobposting(job_page()))))
+        self.assertTrue(scraper.is_target_job(scraper.parse_job(scraper.find_jobposting(
+            job_page(employer="SC FLOROMIN SRL")))))
+        self.assertFalse(scraper.is_target_job(scraper.parse_job(scraper.find_jobposting(
+            job_page(employer="ALTA FIRMA SRL")))))
+
+    def test_fresh_180_days(self):
+        today = date(2026, 11, 28)
+        self.assertTrue(scraper.is_fresh({"posted": "2026-10-31"}, today))
+        self.assertFalse(scraper.is_fresh(
+            {"posted": (today - timedelta(days=181)).isoformat()}, today))
+        self.assertFalse(scraper.is_fresh({"posted": ""}, today))
+
+    def test_expired(self):
+        self.assertFalse(scraper.is_fresh(
+            {"posted": date.today().isoformat(),
+             "valid_through": (date.today() - timedelta(days=1)).isoformat()}))
+
+
+class TestBuildJob(unittest.TestCase):
+    def test_fields(self):
+        built = scraper.build_job(scraper.parse_job(scraper.find_jobposting(job_page())))
+        self.assertEqual(built["company"], "FLOROMIN SRL")
+        self.assertEqual(built["cif"], "4238804")
+        self.assertEqual(built["location"], ["Poiana Stampei"])
+        self.assertEqual(built["status"], "scraped")
+        self.assertRegex(built["date"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_no_personal_data(self):
+        built = scraper.build_job(scraper.parse_job(scraper.find_jobposting(job_page())))
+        for key in ("email", "phone", "cv", "person", "contact"):
+            self.assertNotIn(key, built)
+
+
+class TestMain(unittest.TestCase):
+    def run_main(self, argv):
+        out = io.StringIO()
+        with patch.object(scraper, "wp_jobs", return_value=[listing()]), \
+             patch.object(scraper, "fetch_text", return_value=job_page()), \
+             patch.object(scraper, "upload", return_value='{"count":1}') as upload_mock, \
+             patch.object(sys, "argv", ["scraper.py"] + argv), \
+             redirect_stdout(out):
+            scraper.main()
+        return out.getvalue(), upload_mock
+
+    def test_dry_run_does_not_upload(self):
+        output, upload_mock = self.run_main([])
+        self.assertIn("DRY RUN", output)
+        upload_mock.assert_not_called()
+        payload = json.loads(output.split("JSON pentru peviitor:\n", 1)[1].split("\nDRY RUN", 1)[0])
+        self.assertEqual(len(payload), 1)
+        self.assertEqual(payload[0]["location"], ["Poiana Stampei"])
+
+    def test_upload_sends_only_target_jobs(self):
+        output, upload_mock = self.run_main(["--upload"])
+        self.assertIn("Uploading...", output)
+        upload_mock.assert_called_once()
+        self.assertEqual(len(upload_mock.call_args[0][0]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
