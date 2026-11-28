@@ -13,8 +13,9 @@ trebuie să fie FLOROMIN SRL, iar data publicării să fie de cel mult 180 de zi
 Deci nu dublăm niciun scraper existent.
 
 Reguli respectate:
-  - numai GET public către sursă;
+  - numai GET public către sursă, cu retry pentru erori temporare;
   - GDPR: nu citim și nu salvăm date de contact, CV-uri sau aplicări;
+  - anti-dublare: înainte de upload verificăm URL-urile deja prezente în peviitor;
   - dry-run implicit, `--upload` explicit.
 
 Rulare:
@@ -26,15 +27,21 @@ import html
 import json
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
 CIF = "4238804"
 COMPANY = "FLOROMIN SRL"
 API_URL = "https://www.9to5.ro/wp-json/wp/v2/job-listings?search=FLOROMIN&per_page=100"
+PEVIITOR_SEARCH_URL = "https://api.peviitor.ro/v1/search/?company=FLOROMIN&page=1&rows=100"
 UPLOAD_URL = "https://api.peviitor.ro/v1/scraper/jobs/upload/"
-USER_AGENT = "floromin-srl-python-scraper"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 "
+              "(compatible; peviitor-floromin-scraper)")
 FRESH_DAYS = 180
+RETRYABLE = (408, 425, 429, 500, 502, 503, 504)
 
 ACCEPTED_EMPLOYERS = ("FLOROMIN SRL", "FLOROMIN", "SC FLOROMIN SRL")
 LOCALITY_FIXES = {
@@ -53,11 +60,28 @@ DIACRITICS = str.maketrans({
 })
 
 
-def fetch_text(url):
-    """Download a public page/API response with a plain GET."""
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=90) as response:
-        return response.read().decode("utf-8", "replace")
+def fetch_text(url, attempts=3):
+    """Download a public page/API response; retry transient HTTP/network errors."""
+    last = None
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(url, headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                return response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code not in RETRYABLE or attempt == attempts:
+                raise
+        except Exception as exc:
+            last = exc
+            if attempt == attempts:
+                raise
+        print(f"Încercarea {attempt}/{attempts} eșuată pentru {url}: {last}; reîncerc...")
+        time.sleep(2 ** attempt)
+    raise last
 
 
 def clean_text(value):
@@ -84,8 +108,42 @@ def normalize_locality(raw):
 
 def wp_jobs():
     """Return the public WordPress job-listings collection for this company."""
-    data = json.loads(fetch_text(API_URL))
+    raw = fetch_text(API_URL)
+    start = raw.lstrip()[:1]
+    if start not in ("[", "{"):
+        raise RuntimeError(
+            f"Răspuns neașteptat de la 9to5.ro (așteptam JSON, am primit {start!r}): "
+            f"{raw[:300]!r}"
+        )
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"JSON invalid de la 9to5.ro: {exc}; răspuns: {raw[:300]!r}") from exc
     return data if isinstance(data, list) else []
+
+
+def existing_urls():
+    """Return job URLs already present in peviitor, so the workflow never duplicates."""
+    try:
+        raw = fetch_text(PEVIITOR_SEARCH_URL)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return set()
+        raise RuntimeError(f"Nu pot verifica anti-dublare în peviitor: HTTP {exc.code}") from exc
+    docs = []
+    if raw:
+        start = min([i for i in (raw.find("["), raw.find("{")) if i >= 0] or [-1])
+        if start >= 0:
+            try:
+                parsed = json.loads(raw[start:])
+                if isinstance(parsed, list):
+                    docs = parsed
+                elif isinstance(parsed, dict):
+                    docs = (parsed.get("response") or {}).get("docs") or parsed.get("data") or []
+            except ValueError:
+                docs = []
+    return {clean_text(doc.get("url")) for doc in docs
+            if isinstance(doc, dict) and clean_text(doc.get("url"))}
 
 
 def find_jobposting(page_html):
@@ -208,6 +266,10 @@ def main():
     today = date.today()
     fresh = [job for job in target if is_fresh(job, today)]
     stale = [job for job in target if not is_fresh(job, today)]
+
+    existing = existing_urls() if "--upload" in sys.argv else set()
+    duplicate_urls = [job["url"] for job in fresh if job["url"] in existing]
+    fresh = [job for job in fresh if job["url"] not in existing]
     peviitor_jobs = [build_job(job) for job in fresh]
 
     print(f"Sursa: {API_URL}")
@@ -215,6 +277,8 @@ def main():
     print(f"Joburi ale entității {COMPANY} (CIF {CIF}): {len(target)}")
     print(f"Pagini cu structură necunoscută: {broken}")
     print(f"Proaspete (<= {FRESH_DAYS} zile): {len(fresh)} | Mai vechi: {len(stale)}")
+    if "--upload" in sys.argv:
+        print(f"Deja în peviitor (nu se reîncarcă): {len(duplicate_urls)}")
 
     if stale:
         print("\nJoburi mai vechi de 180 de zile (nu se încarcă):")
